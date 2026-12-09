@@ -28,7 +28,12 @@ fi
 
 echo "Deploying $BRANCH ($(git log -1 --format='%h %s' "origin/$BRANCH")) to $ENVIRONMENT"
 
-out=$(gh workflow run "$WORKFLOW" --ref "$BRANCH" -f environment="$ENVIRONMENT" 2>&1)
+# `out=$(…)` alone would let `set -e` exit here without showing gh's error.
+if ! out=$(gh workflow run "$WORKFLOW" --ref "$BRANCH" -f environment="$ENVIRONMENT" 2>&1); then
+    echo "Could not start the $WORKFLOW workflow:" >&2
+    echo "$out" >&2
+    exit 1
+fi
 run_id=$(grep -oE '/runs/[0-9]+' <<<"$out" | grep -oE '[0-9]+$' || true)
 
 if [ -z "$run_id" ]; then
@@ -37,14 +42,36 @@ if [ -z "$run_id" ]; then
     exit 1
 fi
 
-echo "Run: $(grep -oE 'https://[^ ]+/runs/[0-9]+' <<<"$out")"
+run_url=$(grep -oE 'https://[^ ]+/runs/[0-9]+' <<<"$out" || true)
+echo "Run: $run_url"
+
+# GitHub can answer 404 for a run it created a moment ago: wait until it is visible.
+for _ in $(seq 1 20); do
+    gh run view "$run_id" --json status >/dev/null 2>&1 && break
+    sleep 3
+done
 
 # Waits for every job in the run; non-zero if any fails.
-if ! gh run watch "$run_id" --exit-status; then
-    echo >&2
-    echo "Deployment failed — log of the failed step(s):" >&2
-    gh run view "$run_id" --log-failed >&2
-    exit 1
+if gh run watch "$run_id" --exit-status; then
+    echo "Deployed."
+    exit 0
 fi
 
-echo "Deployed."
+# watch also exits non-zero when it cannot follow the run, so trust the run's own result.
+conclusion=$(gh run view "$run_id" --json conclusion --jq .conclusion 2>/dev/null || true)
+case "$conclusion" in
+    success)
+        echo "Deployed."
+        ;;
+    "")
+        echo >&2
+        echo "Could not follow the run; it may still be in progress: $run_url" >&2
+        exit 1
+        ;;
+    *)
+        echo >&2
+        echo "Deployment $conclusion — log of the failed step(s):" >&2
+        gh run view "$run_id" --log-failed >&2
+        exit 1
+        ;;
+esac
